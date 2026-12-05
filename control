@@ -1,6 +1,6 @@
 Package: com.minis.wxvoipring
 Name: WXVoipRing
-Version: 1.0.0
+Version: 2.0.0
 Architecture: iphoneos-arm64
 Description: 在微信通话气泡后显示对方呼叫/响铃时长
 Maintainer: minis

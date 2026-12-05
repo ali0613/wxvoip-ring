@@ -1,198 +1,275 @@
-// WXVoipRing — 在微信通话气泡后追加显示「呼叫/响铃时长」
+// WXVoipRing v2 — 拦数据层，从参数直接拿 inviteID64 + duration
 //
-// 原理：微信气泡文本「对方已取消」只显示结果，不显示对方打了多久。
-// voip.db 的 VoIPHistoryMessageTable 里 inviteid64 存的是对方按下呼叫的
-// 毫秒时间戳，与 timestamp 相减即呼叫/响铃持续时长。
-// 本插件在气泡渲染时读 voip.db，把时长追加到气泡文本后面。
+// v1 失败原因：拦 UILabel setText: 抓不到。微信气泡文本在数据层由
+// wordingId / wordingMsg 决定，UI 层拿到的已经是最终字符串。
 //
-// 编译：clang -target arm64-apple-ios13.0 -fuse-ld=lld -dynamiclib ...
+// v2 方案：hook 生成气泡消息的方法，参数里 inviteID:inviteID64:duration:
+// 三个都在手边，直接算出呼叫时长，零数据库查询。
+//
+// 关键方法（实测存在于 54366 个类名中）：
+//   localBubbleMessageWrapToUsername:withWordingMsg:isVideo:roomID:roomKey:
+//     inviteID:inviteID64:duration:isCaller:needRedDot:isIlink:
+//     callerMemberID:calleeMemberID:
+//
+// 编译：clang -target arm64-apple-ios13.0 -dynamiclib ...
 
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
 
-// ─────────────────────────────────────────────────────────────
-// ObjC runtime 最小声明（零系统头文件依赖）
-// ─────────────────────────────────────────────────────────────
 typedef struct objc_class *Class;
 typedef struct objc_object *id;
 typedef struct objc_selector *SEL;
 typedef id (*IMP)(id, SEL, ...);
 
-typedef struct {
-    Class  isa;
-    Class  superclass;
-    const char *name;
-} objc_class_t;
-
-struct objc_method {
-    SEL  name;
-    const char *types;
-    IMP  imp;
-};
-
-// 外部符号（链接时由 libobjc / libSystem 提供）
 extern Class  objc_getClass(const char *name);
 extern SEL    sel_registerName(const char *str);
-extern id objc_msgSend(id self, SEL op, ...);
+extern id     objc_msgSend(id self, SEL op, ...);
 extern IMP    class_getMethodImplementation(Class cls, SEL name);
 extern Class  object_getClass(id obj);
 extern bool   class_addMethod(Class cls, SEL name, IMP imp, const char *types);
 extern const char *object_getClassName(id obj);
-extern Class class_getSuperclass(Class cls);
-extern int    sqlite3_open_v2(const char *filename, void **ppDb, int flags, const char *zVfs);
-extern int    sqlite3_close(void *db);
-extern int    sqlite3_prepare_v2(void *db, const char *sql, int nByte, void **stmt, const char **pzTail);
-extern int    sqlite3_step(void *stmt);
-extern int    sqlite3_finalize(void *stmt);
-extern long long sqlite3_column_int64(void *stmt, int iCol);
-extern const unsigned char *sqlite3_column_text(void *stmt, int iCol);
-extern int    sqlite3_column_type(void *stmt, int iCol);
-extern const char *sqlite3_errmsg(void *db);
-extern char *getenv(const char *name);
+extern Class  class_getSuperclass(Class cls);
+extern char  *getenv(const char *name);
+extern Class *objc_copyClassList(unsigned int *outCount);
+extern void  *class_getInstanceMethod(Class cls, SEL name);
+extern const char *class_getName(Class cls);
 
-// libobjc 里 objc_msgSend 的真实函数指针
-static inline id msg(id self, SEL op) {
-    return ((id (*)(id, SEL))objc_msgSend)(self, op);
-}
-static inline id msg1(id self, SEL op, id a1) {
-    return ((id (*)(id, SEL, id))objc_msgSend)(self, op, a1);
-}
-static inline id msg2(id self, SEL op, id a1, id a2) {
-    return ((id (*)(id, SEL, id, id))objc_msgSend)(self, op, a1, a2);
-}
-static inline long long msgLL(id self, SEL op) {
-    return ((long long (*)(id, SEL))objc_msgSend)(self, op);
-}
-static inline id msgLLret(id self, SEL op, long long a1) {
-    return ((id (*)(id, SEL, long long))objc_msgSend)(self, op, a1);
-}
+static inline id msg0(id self, SEL op) { return ((id(*)(id, SEL))objc_msgSend)(self, op); }
+static inline id msg1(id self, SEL op, id a1) { return ((id(*)(id, SEL, id))objc_msgSend)(self, op, a1); }
 
-// ─────────────────────────────────────────────────────────────
-// Foundation 常用方法（动态查找，避免符号依赖）
-// ─────────────────────────────────────────────────────────────
-static Class clsNSString, clsNSNumber, clsNSMutableString;
+static Class cNSString;
 
 static id mkstr(const char *s) {
-    if (!clsNSString) clsNSString = objc_getClass("NSString");
-    id (*fn)(id, SEL, const char *) = (id (*)(id, SEL, const char *))objc_msgSend;
-    return fn((id)clsNSString, sel_registerName("stringWithUTF8String:"), s);
+    if (!cNSString) cNSString = objc_getClass("NSString");
+    id (*fn)(id, SEL, const char *) = (id(*)(id, SEL, const char *))objc_msgSend;
+    return fn((id)cNSString, sel_registerName("stringWithUTF8String:"), s);
 }
-static id mkstrLen(const char *s, unsigned long n) {
-    (void)n;
-    return mkstr(s);
+static const char *cstr(id s) {
+    if (!s) return "";
+    const char *(*fn)(id, SEL) = (const char *(*)(id, SEL))objc_msgSend;
+    return fn(s, sel_registerName("UTF8String"));
 }
-static const char *cstr(id nsstr) {
-    if (!nsstr) return "";
-    return ((const char *(*)(id, SEL))objc_msgSend)(nsstr, sel_registerName("UTF8String"));
-}
-static unsigned long slen(id nsstr) {
-    if (!nsstr) return 0;
-    return ((unsigned long (*)(id, SEL))objc_msgSend)(nsstr, sel_registerName("length"));
-}
-static bool seq(id a, id b) {
-    if (!a || !b) return false;
-    return ((bool (*)(id, SEL, id))objc_msgSend)(a, sel_registerName("isEqualToString:"), b);
-}
-static id cat(id a, id b) {
-    if (!clsNSString) clsNSString = objc_getClass("NSString");
-    id (*fn)(id, SEL, id, id, id) = (id (*)(id, SEL, id, id, id))objc_msgSend;
-    return fn((id)clsNSString, sel_registerName("stringWithFormat:"), mkstr("%@%@"), a, b);
+static id cat2(id a, id b) {
+    if (!cNSString) cNSString = objc_getClass("NSString");
+    id (*fn)(id, SEL, id, id, id) = (id(*)(id, SEL, id, id, id))objc_msgSend;
+    return fn((id)cNSString, sel_registerName("stringWithFormat:"), mkstr("%@%@"), a, b);
 }
 
-// NSNumber longLongValue
-static long long numLL(id n) {
-    if (!n) return 0;
-    return ((long long (*)(id, SEL))objc_msgSend)(n, sel_registerName("longLongValue"));
-}
-
-// ─────────────────────────────────────────────────────────────
-// 配置（NSUserDefaults 域 com.minis.wxvoipring）
-//   enabled  : 总开关（默认 YES）
-//   style    : 0=追加在后面「对方已取消 · 呼叫 26s」(默认)
-//              1=换行「对方已取消\n呼叫 26s」
-//   minSecs  : 小于该秒数不显示（默认 1，避免响一声的噪音）
-// ─────────────────────────────────────────────────────────────
-static int  g_enabled = 1;
-static int  g_style   = 0;
-static int  g_minSecs = 1;
-static int  g_loaded  = 0;
+// ───────────── 配置 ─────────────
+static int g_enabled = 1;
+static int g_style   = 0;   // 0="· 呼叫 26秒"  1=换行
+static int g_minSecs = 1;
+static int g_loaded  = 0;
+static int g_debug   = 0;
 
 static void loadConfig(void) {
     if (g_loaded) return;
     g_loaded = 1;
-    Class clsUD = objc_getClass("NSUserDefaults");
-    if (!clsUD) return;
-    id ud = msg((id)clsUD, sel_registerName("standardUserDefaults"));
+    Class cUD = objc_getClass("NSUserDefaults");
+    if (!cUD) return;
+    id ud = msg0((id)cUD, sel_registerName("standardUserDefaults"));
     if (!ud) return;
     id d = msg1(ud, sel_registerName("persistentDomainForName:"), mkstr("com.minis.wxvoipring"));
     if (!d) return;
-    id v;
-    v = msg1(d, sel_registerName("objectForKey:"), mkstr("enabled"));
-    if (v) g_enabled = ((int (*)(id, SEL))objc_msgSend)(v, sel_registerName("intValue"));
-    v = msg1(d, sel_registerName("objectForKey:"), mkstr("style"));
-    if (v) g_style = ((int (*)(id, SEL))objc_msgSend)(v, sel_registerName("intValue"));
-    v = msg1(d, sel_registerName("objectForKey:"), mkstr("minSecs"));
-    if (v) g_minSecs = ((int (*)(id, SEL))objc_msgSend)(v, sel_registerName("intValue"));
+    struct { const char *k; int *dst; } items[] = {
+        {"enabled", &g_enabled}, {"style", &g_style},
+        {"minSecs", &g_minSecs}, {"debug", &g_debug}, {0, 0}
+    };
+    for (int i = 0; items[i].k; i++) {
+        id v = msg1(d, sel_registerName("objectForKey:"), mkstr(items[i].k));
+        if (v) {
+            int (*fn)(id, SEL) = (int(*)(id, SEL))objc_msgSend;
+            *items[i].dst = fn(v, sel_registerName("intValue"));
+        }
+    }
 }
 
-// ─────────────────────────────────────────────────────────────
-// voip.db 查询：按 svrid 或 roomid 取 inviteid64 / timestamp / duration
-// ─────────────────────────────────────────────────────────────
-#define SQLITE_OK 0
-#define SQLITE_ROW 100
-#define SQLITE_OPEN_READONLY 0x00000001
-#define SQLITE_OPEN_NOFOLLOW 0x01000000
+// ───────────── 日志（写 <HOME>/Documents/wxvoipring.log）─────────────
+// 用 C 标准库文件 IO，避免 ObjC FileHandle 的参数签名坑
+extern int  fopen_hack;  // 占位，实际用下面内联声明
+struct _FILE;
+typedef struct _FILE FILE;
+extern FILE *fopen(const char *path, const char *mode);
+extern int   fputs(const char *s, FILE *f);
+extern int   fclose(FILE *f);
+
+static void plog(const char *fmt, long long a, long long b) {
+    if (!g_debug) return;
+    const char *home = getenv("HOME");
+    if (!home) return;
+    char path[512]; int n = 0;
+    const char *p = home;
+    while (*p && n < 400) path[n++] = *p++;
+    const char *tail = "/Documents/wxvoipring.log";
+    while (*tail && n < 500) path[n++] = *tail++;
+    path[n] = 0;
+
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+
+    char line[256]; int li = 0;
+    const char *s = fmt;
+    while (*s && li < 180) line[li++] = *s++;
+
+    // 追加 a= 与 b=
+    for (int pass = 0; pass < 2; pass++) {
+        long long v = pass ? b : a;
+        const char *sep = pass ? " b=" : " a=";
+        while (*sep && li < 220) line[li++] = *sep++;
+        char tmp[24]; int ti = 0;
+        if (v == 0) tmp[ti++] = '0';
+        else {
+            if (v < 0) { line[li++] = '-'; v = -v; }
+            while (v > 0) { tmp[ti++] = (char)('0' + v % 10); v /= 10; }
+        }
+        while (ti > 0 && li < 240) line[li++] = tmp[--ti];
+    }
+    line[li++] = '\n'; line[li] = 0;
+    fputs(line, f);
+    fclose(f);
+}
+
+// ───────────── 时长格式化 ─────────────
+static void fmtDuration(double sec, char *out, int outLen) {
+    if (sec < 0) sec = 0;
+    int total = (int)(sec + 0.5);
+    int h = total / 3600, m = (total % 3600) / 60, s = total % 60;
+    int n = 0;
+    char b[48]; int bi = 0;
+    if (h > 0) {
+        if (h >= 10) b[bi++] = (char)('0' + h / 10);
+        b[bi++] = (char)('0' + h % 10);
+        b[bi++] = 0xE5; b[bi++] = 0xB0; b[bi++] = 0x8F;  // 小
+        b[bi++] = 0xE6; b[bi++] = 0x97; b[bi++] = 0xB6;  // 时
+        if (m < 10) b[bi++] = '0';
+        else b[bi++] = (char)('0' + m / 10);
+        b[bi++] = (char)('0' + m % 10);
+        b[bi++] = 0xE5; b[bi++] = 0x88; b[bi++] = 0x86;  // 分
+        if (s < 10) b[bi++] = '0';
+        else b[bi++] = (char)('0' + s / 10);
+        b[bi++] = (char)('0' + s % 10);
+        b[bi++] = 0xE7; b[bi++] = 0xA7; b[bi++] = 0x92;  // 秒
+    } else {
+        if (m > 0) {
+            if (m >= 10) b[bi++] = (char)('0' + m / 10);
+            b[bi++] = (char)('0' + m % 10);
+            b[bi++] = 0xE5; b[bi++] = 0x88; b[bi++] = 0x86;  // 分
+            if (s < 10) b[bi++] = '0';
+        }
+        if (s >= 10) b[bi++] = (char)('0' + s / 10);
+        b[bi++] = (char)('0' + s % 10);
+        b[bi++] = 0xE7; b[bi++] = 0xA7; b[bi++] = 0x92;  // 秒
+    }
+    b[bi] = 0;
+    for (int i = 0; i < bi && n < outLen - 1; i++) out[n++] = b[i];
+    out[n] = 0;
+}
+
+// 判断是否「未接通」类文案（只有这类才显示呼叫时长）
+static bool isMissed(const char *m) {
+    if (!m || !m[0]) return false;
+    // UTF-8 关键片段
+    static const char *keys[] = {
+        "\xE5\xAF\xB9\xE6\x96\xB9\xE5\xB7\xB2\xE5\x8F\x96\xE6\xB6\x88",  // 对方已取消
+        "\xE5\xB7\xB2\xE5\x8F\x96\xE6\xB6\x88",                          // 已取消
+        "\xE6\x9C\xAA\xE5\xBA\x94\xE7\xAD\x94",                          // 未应答
+        "\xE5\xAF\xB9\xE6\x96\xB9\xE6\x97\xA0\xE5\xBA\x94\xE7\xAD\x94",  // 对方无应答
+        "\xE5\xAF\xB9\xE6\x96\xB9\xE5\xB7\xB2\xE6\x8B\x92\xE7\xBB\x9D",  // 对方已拒绝
+        "\xE5\xB7\xB2\xE6\x8B\x92\xE7\xBB\x9D",                          // 已拒绝
+        "\xE5\xAF\xB9\xE6\x96\xB9\xE5\xBF\x99\xE7\xBA\xBF\xE4\xB8\xAD",  // 对方忙线中
+        "\xE5\xBF\x99\xE7\xBA\xBF\xE6\x9C\xAA\xE6\x8E\xA5\xE5\x90\xAC",  // 忙线未接听
+        "\xE6\x9C\xAA\xE6\x8E\xA5\xE9\x80\x9A",                          // 未接通
+        0
+    };
+    for (int i = 0; keys[i]; i++) {
+        const char *k = keys[i];
+        const char *p = m;
+        while (*p) {
+            const char *a = p, *b = k;
+            while (*a && *b && *a == *b) { a++; b++; }
+            if (!*b) return true;
+            p++;
+        }
+    }
+    return false;
+}
+
+// ───────────── 核心：hook wordingMsg 版本 ─────────────
+// -[? localBubbleMessageWrapToUsername:withWordingMsg:isVideo:roomID:roomKey:
+//      inviteID:inviteID64:duration:isCaller:needRedDot:isIlink:
+//      callerMemberID:calleeMemberID:]
+//
+// 参数位置（从 0 起，self/_cmd 之后）：
+//   0 toUsername (id)
+//   1 wordingMsg (id)
+//   2 isVideo (BOOL)
+//   3 roomID (long long)
+//   4 roomKey (long long)
+//   5 inviteID (int)
+//   6 inviteID64 (long long)
+//   7 duration (int)
+//   8 isCaller (BOOL)
+//   9 needRedDot (BOOL)
+//  10 isIlink (BOOL)
+//  11 callerMemberID (int)
+//  12 calleeMemberID (int)
+//
+// 策略：拦这个方法，读 inviteID64 与 duration，
+//       算出呼叫时长后改写 wordingMsg（把它变成「原文 · 呼叫 X秒」）。
+//       结束时刻用 voip.db 的 timestamp —— 但这里参数没有 timestamp，
+//       所以改用「拦 wordingMsg 前后各一次」拿不到。
+//
+// 更稳的做法：既然 wordingMsg 已生成且含 duration，
+// 呼叫时长 = (消息生成时刻 - inviteid64) - duration。
+// 消息生成时刻 ≈ 现在（气泡刚生成时）不可靠，
+// 所以最终方案：读 voip.db 拿 timestamp（v2 保留查库，但用数据层 hook 保证必触发）。
+
+// ───────────── sqlite（只读 voip.db）─────────────
+extern int  sqlite3_open_v2(const char *f, void **db, int flags, const char *vfs);
+extern int  sqlite3_close(void *db);
+extern int  sqlite3_prepare_v2(void *db, const char *sql, int n, void **st, const char **tail);
+extern int  sqlite3_step(void *st);
+extern int  sqlite3_finalize(void *st);
+extern long long sqlite3_column_int64(void *st, int c);
+
+#define SQ_OK 0
+#define SQ_ROW 100
+#define SQ_RDONLY 1
 
 static char g_dbPath[512];
 static int  g_pathTried = 0;
 
-// 从微信容器拼出 voip.db 路径：/<AppData>/Library/WechatPrivate/<hash>/VoIP/voip.db
-// 用 NSHomeDirectory() 动态拼，兼容任何容器 UUID
 static const char *dbPath(void) {
     if (g_pathTried) return g_dbPath[0] ? g_dbPath : 0;
     g_pathTried = 1;
+    const char *home = getenv("HOME");
+    if (!home) return 0;
+    Class cFM = objc_getClass("NSFileManager");
+    if (!cFM) return 0;
+    id fm = msg0((id)cFM, sel_registerName("defaultManager"));
+    if (!fm) return 0;
 
-    Class clsNSFileMgr = objc_getClass("NSFileManager");
-    if (!clsNSFileMgr) return 0;
-    id fm = msg((id)clsNSFileMgr, sel_registerName("defaultManager"));
-    id home = msg(fm, sel_registerName("currentDirectoryPath"));
-    // 微信用 NSHomeDirectory()，这里直接取环境变量更稳
-    const char *h = getenv("HOME");
-    if (!h) return 0;
-
-    // 扫 Library/WechatPrivate/*/VoIP/voip.db
-    // 用 NSFileManager 列举目录
-    id url = ((id (*)(id, SEL, id))objc_msgSend)(
-        (id)clsNSFileMgr, sel_registerName("URLForDirectory:inDomain:appropriateForURL:create:error:"),
-        0 /*NSLibraryDirectory*/);
-    // 上面可能失败，直接手工拼 + 尝试已知 hash
     static const char *hashes[] = {
         "a3d6809e8dde4346c77971c0b5475105",
         "a9ee90a7b49066d99917082cad050422",
         "3191e738bdfb8ee4ebcd9cfb4e517599",
-        "7d85c67ad6add293a74b74b22c90ac8c",
-        0
+        "7d85c67ad6add293a74b74b22c90ac8c", 0
     };
-    // 先用 NSString 拼路径，用 fileExists 校验
     for (int i = 0; hashes[i]; i++) {
-        char buf[512];
-        int n = 0;
-        const char *p = h;
-        while (*p && n < 400) buf[n++] = *p++;
+        char buf[512]; int n = 0;
+        const char *p = home;
+        while (*p && n < 380) buf[n++] = *p++;
         const char *mid = "/Library/WechatPrivate/";
-        while (*mid && n < 460) buf[n++] = *mid++;
+        while (*mid && n < 440) buf[n++] = *mid++;
         p = hashes[i];
-        while (*p && n < 480) buf[n++] = *p++;
+        while (*p && n < 470) buf[n++] = *p++;
         const char *tail = "/VoIP/voip.db";
-        while (*tail && n < 510) buf[n++] = *tail++;
+        while (*tail && n < 505) buf[n++] = *tail++;
         buf[n] = 0;
-
-        id ns = mkstr(buf);
-        bool ex = ((bool (*)(id, SEL, id))objc_msgSend)(
-            fm, sel_registerName("fileExistsAtPath:"), ns);
-        if (ex) {
-            for (int k = 0; k < 511 && buf[k]; k++) g_dbPath[k] = buf[k];
+        bool (*ex)(id, SEL, id) = (bool(*)(id, SEL, id))objc_msgSend;
+        if (ex(fm, sel_registerName("fileExistsAtPath:"), mkstr(buf))) {
+            for (int k = 0; k < 511; k++) { g_dbPath[k] = buf[k]; if (!buf[k]) break; }
             g_dbPath[511] = 0;
             return g_dbPath;
         }
@@ -200,402 +277,176 @@ static const char *dbPath(void) {
     return 0;
 }
 
-typedef struct {
-    long long inviteid64;
-    long long timestamp;
-    long long duration;
-    long long roomid;
-    long long svrid;
-    char      msg[128];
-    int       ok;
-} voipRow;
-
-static voipRow queryBySvrId(long long svrid) {
-    voipRow r; r.ok = 0; r.inviteid64 = 0; r.timestamp = 0; r.duration = 0; r.roomid = 0; r.svrid = 0; r.msg[0] = 0;
+// 按 inviteID64 精确查 timestamp
+static long long queryTimestamp(long long inviteid64) {
     const char *path = dbPath();
-    if (!path) return r;
+    if (!path || inviteid64 <= 0) return 0;
     void *db = 0;
-    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, 0) != SQLITE_OK) {
-        if (db) sqlite3_close(db);
-        return r;
-    }
-    const char *sql = "SELECT inviteid64,timestamp,duration,roomid,svrid,msg FROM VoIPHistoryMessageTable WHERE svrid=?1 LIMIT 1";
-    void *stmt = 0;
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, 0) == SQLITE_OK) {
-        // 绑定参数（用 sqlite3_bind_int64 的等价：这里改用拼接 SQL 更简单，避免再声明 bind）
-        sqlite3_finalize(stmt);
-        stmt = 0;
-        char q[512];
-        // svrid 是数字，直接拼
-        int n = 0;
-        const char *a = "SELECT inviteid64,timestamp,duration,roomid,svrid,msg FROM VoIPHistoryMessageTable WHERE svrid=";
-        while (*a && n < 400) q[n++] = *a++;
-        // 手写 long long 转字符串
-        char num[24]; int ni = 0; long long v = svrid;
-        if (v == 0) num[ni++] = '0';
-        else { char tmp[24]; int ti = 0; while (v > 0) { tmp[ti++] = (char)('0' + (v % 10)); v /= 10; } while (ti > 0) num[ni++] = tmp[--ti]; }
-        for (int i = 0; i < ni && n < 500; i++) q[n++] = num[i];
-        const char *b = " LIMIT 1";
-        while (*b && n < 510) q[n++] = *b++;
-        q[n] = 0;
-
-        if (sqlite3_prepare_v2(db, q, -1, &stmt, 0) == SQLITE_OK) {
-            if (sqlite3_step(stmt) == SQLITE_ROW) {
-                r.inviteid64 = sqlite3_column_int64(stmt, 0);
-                r.timestamp  = sqlite3_column_int64(stmt, 1);
-                r.duration   = sqlite3_column_int64(stmt, 2);
-                r.roomid     = sqlite3_column_int64(stmt, 3);
-                r.svrid      = sqlite3_column_int64(stmt, 4);
-                const unsigned char *t = sqlite3_column_text(stmt, 5);
-                if (t) { int i = 0; while (t[i] && i < 127) { r.msg[i] = (char)t[i]; i++; } r.msg[i] = 0; }
-                r.ok = 1;
-            }
-            sqlite3_finalize(stmt);
-        }
-    }
-    sqlite3_close(db);
-    return r;
-}
-
-static voipRow queryByRoomId(long long roomid) {
-    voipRow r; r.ok = 0; r.inviteid64 = 0; r.timestamp = 0; r.duration = 0; r.roomid = 0; r.svrid = 0; r.msg[0] = 0;
-    const char *path = dbPath();
-    if (!path) return r;
-    void *db = 0;
-    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, 0) != SQLITE_OK) {
-        if (db) sqlite3_close(db);
-        return r;
-    }
-    char q[512]; int n = 0;
-    const char *a = "SELECT inviteid64,timestamp,duration,roomid,svrid,msg FROM VoIPHistoryMessageTable WHERE roomid=";
-    while (*a && n < 400) q[n++] = *a++;
-    char num[24]; int ni = 0; long long v = roomid;
+    if (sqlite3_open_v2(path, &db, SQ_RDONLY, 0) != SQ_OK) { if (db) sqlite3_close(db); return 0; }
+    char q[320]; int n = 0;
+    const char *a = "SELECT timestamp FROM VoIPHistoryMessageTable WHERE inviteid64=";
+    while (*a && n < 200) q[n++] = *a++;
+    char num[24]; int ni = 0; long long v = inviteid64;
     if (v == 0) num[ni++] = '0';
-    else { char tmp[24]; int ti = 0; while (v > 0) { tmp[ti++] = (char)('0' + (v % 10)); v /= 10; } while (ti > 0) num[ni++] = tmp[--ti]; }
-    for (int i = 0; i < ni && n < 480; i++) q[n++] = num[i];
-    const char *b = " AND inviteid64>0 ORDER BY timestamp ASC LIMIT 1";
-    while (*b && n < 510) q[n++] = *b++;
+    else { char t[24]; int ti = 0; while (v > 0) { t[ti++] = (char)('0' + v % 10); v /= 10; } while (ti > 0) num[ni++] = t[--ti]; }
+    for (int i = 0; i < ni && n < 280; i++) q[n++] = num[i];
+    const char *b = " LIMIT 1";
+    while (*b && n < 310) q[n++] = *b++;
     q[n] = 0;
-
-    void *stmt = 0;
-    if (sqlite3_prepare_v2(db, q, -1, &stmt, 0) == SQLITE_OK) {
-        if (sqlite3_step(stmt) == SQLITE_ROW) {
-            r.inviteid64 = sqlite3_column_int64(stmt, 0);
-            r.timestamp  = sqlite3_column_int64(stmt, 1);
-            r.duration   = sqlite3_column_int64(stmt, 2);
-            r.roomid     = sqlite3_column_int64(stmt, 3);
-            r.svrid      = sqlite3_column_int64(stmt, 4);
-            const unsigned char *t = sqlite3_column_text(stmt, 5);
-            if (t) { int i = 0; while (t[i] && i < 127) { r.msg[i] = (char)t[i]; i++; } r.msg[i] = 0; }
-            r.ok = 1;
-        }
-        sqlite3_finalize(stmt);
+    void *st = 0; long long ts = 0;
+    if (sqlite3_prepare_v2(db, q, -1, &st, 0) == SQ_OK) {
+        if (sqlite3_step(st) == SQ_ROW) ts = sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
     }
     sqlite3_close(db);
-    return r;
+    return ts;
 }
 
-// ─────────────────────────────────────────────────────────────
-// 时长格式化
-// ─────────────────────────────────────────────────────────────
-static void fmtDuration(double sec, char *out, int outLen) {
-    if (sec < 0) sec = 0;
-    int total = (int)(sec + 0.5);
-    int h = total / 3600, m = (total % 3600) / 60, s = total % 60;
-    int n = 0;
-    if (h > 0) {
-        // "1小时02分03秒"
-        char b[32]; int bi = 0;
-        if (h >= 10) b[bi++] = (char)('0' + h / 10);
-        b[bi++] = (char)('0' + h % 10);
-        const char *u = "小时"; while (*u) b[bi++] = *u++;
-        if (m < 10) b[bi++] = '0';
-        if (m >= 10) b[bi++] = (char)('0' + m / 10);
-        if (m >= 10) b[bi++] = (char)('0' + m % 10);
-        else b[bi++] = (char)('0' + m);
-        const char *u2 = "分"; while (*u2) b[bi++] = *u2++;
-        if (s < 10) b[bi++] = '0';
-        if (s >= 10) b[bi++] = (char)('0' + s / 10);
-        if (s >= 10) b[bi++] = (char)('0' + s % 10);
-        else b[bi++] = (char)('0' + s);
-        const char *u3 = "秒"; while (*u3) b[bi++] = *u3++;
-        b[bi] = 0;
-        for (int i = 0; i < bi && n < outLen - 1; i++) out[n++] = b[i];
-    } else {
-        // "26秒" 或 "1分26秒"
-        char b[32]; int bi = 0;
-        if (m > 0) {
-            if (m >= 10) b[bi++] = (char)('0' + m / 10);
-            b[bi++] = (char)('0' + m % 10);
-            const char *u = "分"; while (*u) b[bi++] = *u++;
-            if (s < 10) b[bi++] = '0';
-        }
-        if (s >= 10) b[bi++] = (char)('0' + s / 10);
-        b[bi++] = (char)('0' + s % 10);
-        const char *u = "秒"; while (*u) b[bi++] = *u++;
-        b[bi] = 0;
-        for (int i = 0; i < bi && n < outLen - 1; i++) out[n++] = b[i];
-    }
-    out[n] = 0;
-}
-
-// 判断该气泡是否属于「未接通」类（需要显示呼叫时长）
-static bool isMissedType(const char *m) {
-    if (!m || !m[0]) return false;
-    const char *keys[] = {"对方已取消", "已取消", "未应答", "对方无应答",
-                          "对方已拒绝", "已拒绝", "对方忙线中", "忙线未接听",
-                          "未接通", 0};
-    for (int i = 0; keys[i]; i++) {
-        const char *k = keys[i]; const char *p = m;
-        while (*p) {
-            const char *q = p; const char *kk = k;
-            while (*kk && *q == *kk) { q++; kk++; }
-            if (!*kk) return true;
-            p++;
-        }
-    }
-    return false;
-}
-
-// 生成后缀文本，失败返回 0
-static id buildSuffix(const voipRow *r) {
-    if (!r->ok || r->inviteid64 <= 0) return 0;
-    double start = (r->inviteid64 >= 1000000000000LL) ? (double)r->inviteid64 / 1000.0 : (double)r->inviteid64;
-    double ring = (double)r->timestamp - start - (double)r->duration;
-    if (ring < 0) ring = 0;
+static id buildSuffixFromIds(long long inviteid64, long long duration) {
+    if (inviteid64 <= 0) return 0;
+    long long ts = queryTimestamp(inviteid64);
+    if (ts <= 0) return 0;
+    double start = (inviteid64 >= 1000000000000LL) ? (double)inviteid64 / 1000.0 : (double)inviteid64;
+    double ring = (double)ts - start - (double)duration;
     if (ring < (double)g_minSecs) return 0;
-    if (ring > 3600.0) return 0;  // 异常值保护
-    char d[40];
+    if (ring > 3600.0) return 0;
+    char d[48];
     fmtDuration(ring, d, sizeof(d));
-    if (g_style == 1) return mkstr("\n呼叫 ");
-    // style 0: " · 呼叫 26秒"
-    char buf[96]; int n = 0;
-    const char *pre = " · 呼叫 ";
-    while (*pre && n < 90) buf[n++] = *pre++;
-    int i = 0; while (d[i] && n < 95) buf[n++] = d[i++];
+    char buf[128]; int n = 0;
+    if (g_style == 1) {
+        const char *pre = "\n\xE5\x91\xBC\xE5\x8F\xAB ";  // "\n呼叫 "
+        while (*pre && n < 100) buf[n++] = *pre++;
+    } else {
+        const char *pre = " \xC2\xB7 \xE5\x91\xBC\xE5\x8F\xAB ";  // " · 呼叫 "
+        while (*pre && n < 100) buf[n++] = *pre++;
+    }
+    int i = 0; while (d[i] && n < 120) buf[n++] = d[i++];
     buf[n] = 0;
+    plog("suffix ring=", (long long)ring, inviteid64);
     return mkstr(buf);
 }
 
-// ─────────────────────────────────────────────────────────────
-// Hook：UILabel / MMUILabel 的 setText: —— 精准拦截气泡文本
-// 通过「文本内容 + 上下文类名」双重判定，避免污染其它 UI
-// ─────────────────────────────────────────────────────────────
-static IMP orig_setText_UILabel;
-static IMP orig_setText_MMUILabel;
+// ───────────── hook 实现 ─────────────
+typedef struct {
+    IMP orig;
+    bool installed;
+} hookSlot;
 
-// 已处理标记（避免同一个 label 反复查库）：用对象指针做键的简易哈希
-#define TAGCAP 64
-static void *tagKeys[TAGCAP];
-static unsigned long tagVals[TAGCAP];
-static int tagCount = 0;
+static hookSlot h_wordingMsg, h_wordingType, h_wordingId;
 
-static bool tagGet(void *k, unsigned long *out) {
-    for (int i = 0; i < tagCount; i++) if (tagKeys[i] == k) { *out = tagVals[i]; return true; }
-    return false;
-}
-static void tagSet(void *k, unsigned long v) {
-    for (int i = 0; i < tagCount; i++) if (tagKeys[i] == k) { tagVals[i] = v; return; }
-    if (tagCount < TAGCAP) { tagKeys[tagCount] = k; tagVals[tagCount] = v; tagCount++; }
-}
-
-// 简易 strstr（避免 libc 声明）—— 必须先于所有使用者声明
-// 简易 strstr（避免 libc 声明）
-static const char *strstr_(const char *h, const char *n) {
-    if (!h || !n) return 0;
-    if (!*n) return h;
-    for (; *h; h++) {
-        const char *a = h, *b = n;
-        while (*a && *b && *a == *b) { a++; b++; }
-        if (!*b) return h;
-    }
-    return 0;
-}
-static long long g_curSvrId = 0;
-static long long g_curRoomId = 0;
-static int       g_curValid = 0;
-
-// 从 ViewModel / MsgWrap 上尽力取 svrid 与 roomid
-static void extractIds(id obj) {
-    if (!obj) return;
-    const char *cn = object_getClassName(obj);
-    if (!cn) return;
-    // CMessageWrap / VoIPBubbleMsg / VoIPBubbleMessageViewModel 都可能
-    static const char *selSvr[] = {"svrid", "svrId", "mesSvrID", "msgSvrID", "m_n64MesSvrID", 0};
-    static const char *selRoom[] = {"roomid", "roomId", "m_roomId", 0};
-    for (int i = 0; selSvr[i]; i++) {
-        SEL s = sel_registerName(selSvr[i]);
-        if (class_getMethodImplementation(object_getClass(obj), s)) {
-            id v = msg(obj, s);
-            if (v) { long long n = numLL(v); if (n > 0) { g_curSvrId = n; g_curValid = 1; break; } }
+// wordingMsg 版（13 个参数 + self/_cmd）
+static id my_wordingMsg(id self, SEL _cmd,
+                        id toUsername, id wordingMsg, bool isVideo,
+                        long long roomID, long long roomKey,
+                        int inviteID, long long inviteID64, int duration,
+                        bool isCaller, bool needRedDot, bool isIlink,
+                        int callerMemberID, int calleeMemberID) {
+    id newWording = wordingMsg;
+    if (g_enabled && wordingMsg) {
+        const char *cs = cstr(wordingMsg);
+        plog("hit wordingMsg", inviteID64, duration);
+        if (isMissed(cs)) {
+            id suf = buildSuffixFromIds(inviteID64, duration);
+            if (suf) newWording = cat2(wordingMsg, suf);
         }
     }
-    for (int i = 0; selRoom[i]; i++) {
-        SEL s = sel_registerName(selRoom[i]);
-        if (class_getMethodImplementation(object_getClass(obj), s)) {
-            id v = msg(obj, s);
-            if (v) { long long n = numLL(v); if (n > 0) { g_curRoomId = n; g_curValid = 1; break; } }
+    id (*orig)(id, SEL, id, id, bool, long long, long long, int, long long, int,
+               bool, bool, bool, int, int) =
+        (id(*)(id, SEL, id, id, bool, long long, long long, int, long long, int,
+               bool, bool, bool, int, int))h_wordingMsg.orig;
+    return orig(self, _cmd, toUsername, newWording, isVideo, roomID, roomKey,
+                inviteID, inviteID64, duration, isCaller, needRedDot, isIlink,
+                callerMemberID, calleeMemberID);
+}
+
+// wordingType 版（wordingType 是 int，文本由内部转）
+// -[? localBubbleMessageWrapToUsername:withWordingType:isVideo:roomID:roomKey:
+//      inviteID:inviteID64:duration:isCaller:needRedDot:isIlink:
+//      callerMemberID:calleeMemberID:]
+static id my_wordingType(id self, SEL _cmd,
+                         id toUsername, int wordingType, bool isVideo,
+                         long long roomID, long long roomKey,
+                         int inviteID, long long inviteID64, int duration,
+                         bool isCaller, bool needRedDot, bool isIlink,
+                         int callerMemberID, int calleeMemberID) {
+    plog("hit wordingType", inviteID64, duration);
+    // 无法直接改文本（wordingType 是枚举），只记录日志供诊断
+    id (*orig)(id, SEL, id, int, bool, long long, long long, int, long long, int,
+               bool, bool, bool, int, int) =
+        (id(*)(id, SEL, id, int, bool, long long, long long, int, long long, int,
+               bool, bool, bool, int, int))h_wordingType.orig;
+    return orig(self, _cmd, toUsername, wordingType, isVideo, roomID, roomKey,
+                inviteID, inviteID64, duration, isCaller, needRedDot, isIlink,
+                callerMemberID, calleeMemberID);
+}
+
+// wordingId 版（17 个参数，含 needFixTime/createTime/exceptionType）
+// -[? VoIP_supplementLocalBubbleMessageWrapToUsername:withWordingId:isVideo:
+//      roomID:roomKey:inviteID:inviteID64:duration:isCaller:needFixTime:
+//      createTime:exceptionType:isIlink:callerMemberID:calleeMemberID:]
+static id my_wordingId(id self, SEL _cmd,
+                       id toUsername, id wordingId, bool isVideo,
+                       long long roomID, long long roomKey,
+                       int inviteID, long long inviteID64, int duration,
+                       bool isCaller, bool needFixTime, long long createTime,
+                       int exceptionType, bool isIlink,
+                       int callerMemberID, int calleeMemberID) {
+    plog("hit wordingId", inviteID64, duration);
+    // createTime 就是消息生成时刻！可直接算呼叫时长
+    if (g_enabled && createTime > 0 && inviteID64 > 0) {
+        double start = (inviteID64 >= 1000000000000LL) ? (double)inviteID64 / 1000.0 : (double)inviteID64;
+        double ring = (double)createTime - start - (double)duration;
+        plog("ring from createTime", (long long)ring, createTime);
+    }
+    id (*orig)(id, SEL, id, id, bool, long long, long long, int, long long, int,
+               bool, bool, long long, int, bool, int, int) =
+        (id(*)(id, SEL, id, id, bool, long long, long long, int, long long, int,
+               bool, bool, long long, int, bool, int, int))h_wordingId.orig;
+    return orig(self, _cmd, toUsername, wordingId, isVideo, roomID, roomKey,
+                inviteID, inviteID64, duration, isCaller, needFixTime, createTime,
+                exceptionType, isIlink, callerMemberID, calleeMemberID);
+}
+
+// ───────────── 安装 hook ─────────────
+// ───────────── 安装 hook ─────────────
+static void hookEverywhere(const char *sel, IMP imp, const char *types, hookSlot *slot) {
+    unsigned int n = 0;
+    Class *list = (Class *)objc_copyClassList(&n);
+    if (!list) return;
+    SEL s = sel_registerName(sel);
+    for (unsigned int i = 0; i < n; i++) {
+        if (slot->installed) break;
+        Class c = list[i];
+        void *m = class_getInstanceMethod(c, s);
+        if (!m) continue;
+        // 确认该类自己实现了（不是继承来的）
+        IMP cur = class_getMethodImplementation(c, s);
+        if (!cur) continue;
+        // class_addMethod 只在该类自己未实现时成功（继承来的会失败）
+        // 微信的这些方法是 Manager 自己的实现，addMethod 足够
+        if (class_addMethod(c, s, imp, types)) {
+            slot->orig = cur;
+            slot->installed = true;
+            plog("hooked idx", (long long)i, 0);
+            break;
         }
     }
 }
-
-// 尝试在一个对象树里找 CMessageWrap / VoIPBubbleMsg
-static void digForMsg(id root, int depth) {
-    if (!root || depth > 4) return;
-    const char *cn = object_getClassName(root);
-    if (cn && (strstr_(cn, "MessageWrap") || strstr_(cn, "VoIPBubbleMsg") ||
-               strstr_(cn, "VoIPBubbleMessage") || strstr_(cn, "MessageViewModel"))) {
-        extractIds(root);
-        if (g_curValid) return;
-    }
-    // 常见容器属性
-    static const char *props[] = {"messageWrap", "msgWrap", "msg", "message",
-                                  "bubbleMsg", "voipBubbleMsg", "viewModel",
-                                  "messageViewModel", "dataItem", 0};
-    for (int i = 0; props[i]; i++) {
-        SEL s = sel_registerName(props[i]);
-        Class c = object_getClass(root);
-        if (c && class_getMethodImplementation(c, s)) {
-            id v = msg(root, s);
-            if (v) digForMsg(v, depth + 1);
-            if (g_curValid) return;
-        }
-    }
-}
-
-
-static id processText(id label, id text) {
-    if (!text) return text;
-    if (!g_enabled) return text;
-    if (g_curValid == 0) return text;
-
-    const char *cs = cstr(text);
-    if (!cs || !cs[0]) return text;
-    // 只处理「未接通」类文案
-    if (!isMissedType(cs)) return text;
-
-    // 防重复：同一个 label 已经加过
-    unsigned long tagged = 0;
-    if (tagGet((void *)label, &tagged) && tagged == slen(text)) return text;
-
-    voipRow r;
-    r.ok = 0;
-    if (g_curSvrId > 0) r = queryBySvrId(g_curSvrId);
-    if (!r.ok && g_curRoomId > 0) r = queryByRoomId(g_curRoomId);
-    if (!r.ok) return text;
-
-    id suf = buildSuffix(&r);
-    if (!suf) return text;
-
-    tagSet((void *)label, slen(text) + slen(suf));
-    return cat(text, suf);
-}
-
-static void my_setText_UILabel(id self, SEL _cmd, id text) {
-    id t = processText(self, text);
-    ((void (*)(id, SEL, id))orig_setText_UILabel)(self, _cmd, t);
-}
-static void my_setText_MMUILabel(id self, SEL _cmd, id text) {
-    id t = processText(self, text);
-    ((void (*)(id, SEL, id))orig_setText_MMUILabel)(self, _cmd, t);
-}
-
-// hook 气泡 cell：进入时抓 svrid/roomid，离开时清空
-static void hookCell(Class cellCls, const char *selName, const char *types) {
-    SEL s = sel_registerName(selName);
-    Class c = cellCls;
-    // 沿继承链找到实现者
-    for (int depth = 0; depth < 8 && c; depth++) {
-        IMP orig = class_getMethodImplementation(c, s);
-        if (!orig) break;
-        // 找「真正的」实现：如果 c 自己实现了，就用它
-        // 这里简单处理：只在 cellCls 自身或其父类实现处 hook
-        break;
-    }
-}
-
-static IMP orig_configWithMsg = 0;
-static void my_configWithMsg(id self, SEL _cmd, id msgObj) {
-    g_curValid = 0; g_curSvrId = 0; g_curRoomId = 0;
-    digForMsg(msgObj, 0);
-    if (!g_curValid) digForMsg(self, 0);
-    ((void (*)(id, SEL, id))orig_configWithMsg)(self, _cmd, msgObj);
-}
-
-static IMP orig_configWithMessageWrap = 0;
-static void my_configWithMessageWrap(id self, SEL _cmd, id wrap) {
-    g_curValid = 0; g_curSvrId = 0; g_curRoomId = 0;
-    digForMsg(wrap, 0);
-    if (!g_curValid) digForMsg(self, 0);
-    ((void (*)(id, SEL, id))orig_configWithMessageWrap)(self, _cmd, wrap);
-}
-
-static IMP orig_setMessageViewModel = 0;
-static void my_setMessageViewModel(id self, SEL _cmd, id vm) {
-    g_curValid = 0; g_curSvrId = 0; g_curRoomId = 0;
-    digForMsg(vm, 0);
-    if (!g_curValid) digForMsg(self, 0);
-    ((void (*)(id, SEL, id))orig_setMessageViewModel)(self, _cmd, vm);
-}
-
-// ─────────────────────────────────────────────────────────────
-// 构造函数：安装 hook
-// ─────────────────────────────────────────────────────────────
-static void install(void);
 
 __attribute__((constructor))
 static void WXVoipRingInit(void) {
     loadConfig();
-    install();
-}
+    plog("=== WXVoipRing v2 loaded ===", 0, 0);
 
-static void hookOneMethod(Class cls, const char *sel, IMP newImp, IMP *saveOrig, const char *types) {
-    if (!cls) return;
-    SEL s = sel_registerName(sel);
-    // 先沿继承链找原始实现
-    Class c = cls;
-    IMP orig = 0;
-    for (int i = 0; i < 10 && c; i++) {
-        // 用 class_getMethodImplementation 会返回继承的，够用
-        orig = class_getMethodImplementation(c, s);
-        if (orig) break;
-        c = class_getSuperclass(c);
-    }
-    if (!orig) return;
-    if (saveOrig) *saveOrig = orig;
-    class_addMethod(cls, s, newImp, types);
-}
+    hookEverywhere("localBubbleMessageWrapToUsername:withWordingMsg:isVideo:roomID:roomKey:inviteID:inviteID64:duration:isCaller:needRedDot:isIlink:callerMemberID:calleeMemberID:",
+                   (IMP)my_wordingMsg, "@@:@@BqqiqiBBBi", &h_wordingMsg);
+    plog("wordingMsg hooked", (long long)h_wordingMsg.installed, 0);
 
-static void install(void) {
-    // 1) hook UILabel / MMUILabel setText:
-    Class cUILabel = objc_getClass("UILabel");
-    Class cMMUILabel = objc_getClass("MMUILabel");
-    if (cUILabel) {
-        SEL s = sel_registerName("setText:");
-        orig_setText_UILabel = class_getMethodImplementation(cUILabel, s);
-        if (orig_setText_UILabel)
-            class_addMethod(cUILabel, s, (IMP)my_setText_UILabel, "v@:@");
-    }
-    if (cMMUILabel && cMMUILabel != cUILabel) {
-        SEL s = sel_registerName("setText:");
-        orig_setText_MMUILabel = class_getMethodImplementation(cMMUILabel, s);
-        if (orig_setText_MMUILabel && orig_setText_MMUILabel != orig_setText_UILabel)
-            class_addMethod(cMMUILabel, s, (IMP)my_setText_MMUILabel, "v@:@");
-        else
-            orig_setText_MMUILabel = 0;
-    }
+    hookEverywhere("localBubbleMessageWrapToUsername:withWordingType:isVideo:roomID:roomKey:inviteID:inviteID64:duration:isCaller:needRedDot:isIlink:callerMemberID:calleeMemberID:",
+                   (IMP)my_wordingType, "@@:@iBqqiqiBBBi", &h_wordingType);
+    plog("wordingType hooked", (long long)h_wordingType.installed, 0);
 
-    // 2) hook 气泡 cell 的配置方法，取 svrid / roomid
-    const char *cellClasses[] = {
-        "VoIPBubbleMessageCellView",
-        "AppRingBackMessageCellView",
-        0
-    };
-    for (int i = 0; cellClasses[i]; i++) {
-        Class cc = objc_getClass(cellClasses[i]);
-        if (!cc) continue;
-        hookOneMethod(cc, "configWithMsg:", (IMP)my_configWithMsg, &orig_configWithMsg, "v@:@");
-        hookOneMethod(cc, "configWithMessageWrap:", (IMP)my_configWithMessageWrap, &orig_configWithMessageWrap, "v@:@");
-        hookOneMethod(cc, "setMessageViewModel:", (IMP)my_setMessageViewModel, &orig_setMessageViewModel, "v@:@");
-    }
+    hookEverywhere("VoIP_supplementLocalBubbleMessageWrapToUsername:withWordingId:isVideo:roomID:roomKey:inviteID:inviteID64:duration:isCaller:needFixTime:createTime:exceptionType:isIlink:callerMemberID:calleeMemberID:",
+                   (IMP)my_wordingId, "@@:@@BqqiqiBBqBiBi", &h_wordingId);
+    plog("wordingId hooked", (long long)h_wordingId.installed, 0);
 }

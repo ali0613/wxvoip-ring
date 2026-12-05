@@ -36,7 +36,7 @@ jobs:
           def ar_hdr(name, size):
               return (name.ljust(16) + str(int(time.time())).ljust(12) + "0".ljust(6)
                       + "0".ljust(6) + "100644".ljust(8) + str(size).ljust(10) + "`\n").encode()
-          with open("WXVoipRing_1.0.0_iphoneos-arm64.deb","wb") as out:
+          with open("WXVoipRing_2.0.0_iphoneos-arm64.deb","wb") as out:
               out.write(b"!<arch>\n")
               for name in ("debian-binary","control.tar.gz","data.tar.gz"):
                   if name == "debian-binary":
@@ -50,7 +50,7 @@ jobs:
                   out.write(ar_hdr(name, len(data)))
                   out.write(data)
                   if len(data) % 2: out.write(b"\n")
-          print("deb size:", os.path.getsize("WXVoipRing_1.0.0_iphoneos-arm64.deb"))
+          print("deb size:", os.path.getsize("WXVoipRing_2.0.0_iphoneos-arm64.deb"))
           DEB
           ls -l *.deb
       - uses: actions/upload-artifact@v4
