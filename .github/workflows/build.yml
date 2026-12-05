@@ -1,0 +1,43 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  ios:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Xcode
+        run: xcodebuild -version
+      - name: Build dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang -target arm64-apple-ios13.0 -O2 \
+            -isysroot "$SDK" \
+            -framework Foundation -framework UIKit \
+            -lobjc -lsqlite3 \
+            -dynamiclib -o WXVoipRing.dylib src/WXVoipRing.m
+          ls -l WXVoipRing.dylib
+          otool -L WXVoipRing.dylib | head -20
+      - name: Package deb
+        run: |
+          mkdir -p pkg/DEBIAN pkg/Library/MobileSubstrate/DynamicLibraries
+          cp control pkg/DEBIAN/control
+          cp WXVoipRing.dylib pkg/Library/MobileSubstrate/DynamicLibraries/
+          cat > pkg/Library/MobileSubstrate/DynamicLibraries/WXVoipRing.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>Filter</key>
+            <dict>
+              <key>Bundles</key>
+              <array><string>com.tencent.xin</string></array>
+            </dict>
+          </dict>
+          </plist>
+          PLIST
+          dpkg-deb -Zgzip --build pkg WXVoipRing_1.0.0_iphoneos-arm64.deb
+          ls -l *.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WXVoipRing-deb
+          path: "*.deb"
