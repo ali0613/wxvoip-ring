@@ -2,7 +2,7 @@ name: build
 on: [push, workflow_dispatch]
 jobs:
   ios:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Show Xcode
