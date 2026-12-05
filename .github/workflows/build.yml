@@ -22,20 +22,36 @@ jobs:
           mkdir -p pkg/DEBIAN pkg/Library/MobileSubstrate/DynamicLibraries
           cp control pkg/DEBIAN/control
           cp WXVoipRing.dylib pkg/Library/MobileSubstrate/DynamicLibraries/
-          cat > pkg/Library/MobileSubstrate/DynamicLibraries/WXVoipRing.plist <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>Filter</key>
-            <dict>
-              <key>Bundles</key>
-              <array><string>com.tencent.xin</string></array>
-            </dict>
-          </dict>
-          </plist>
+          python3 - <<'PLIST'
+          import plistlib
+          d = {"Filter": {"Bundles": ["com.tencent.xin"]}}
+          with open("pkg/Library/MobileSubstrate/DynamicLibraries/WXVoipRing.plist","wb") as f:
+              plistlib.dump(d, f, fmt=plistlib.FMT_BINARY)
           PLIST
-          dpkg-deb -Zgzip --build pkg WXVoipRing_1.0.0_iphoneos-arm64.deb
+          # macOS runner 没有 dpkg-deb，用 Python 手工打 ar + tar.gz 的 deb
+          python3 - <<'DEB'
+          import subprocess, os, io, tarfile, gzip, time
+          subprocess.run(["tar","-C","pkg","--owner=0","--group=0","-czf","data.tar.gz",
+                          "DEBIAN","Library"], check=True)
+          def ar_hdr(name, size):
+              return (name.ljust(16) + str(int(time.time())).ljust(12) + "0".ljust(6)
+                      + "0".ljust(6) + "100644".ljust(8) + str(size).ljust(10) + "`\n").encode()
+          with open("WXVoipRing_1.0.0_iphoneos-arm64.deb","wb") as out:
+              out.write(b"!<arch>\n")
+              for name in ("debian-binary","control.tar.gz","data.tar.gz"):
+                  if name == "debian-binary":
+                      data = b"2.0\n"
+                  elif name == "control.tar.gz":
+                      subprocess.run(["tar","-C","pkg","--owner=0","--group=0","-czf",
+                                      "control.tar.gz","DEBIAN/control"], check=True)
+                      data = open("control.tar.gz","rb").read()
+                  else:
+                      data = open("data.tar.gz","rb").read()
+                  out.write(ar_hdr(name, len(data)))
+                  out.write(data)
+                  if len(data) % 2: out.write(b"\n")
+          print("deb size:", os.path.getsize("WXVoipRing_1.0.0_iphoneos-arm64.deb"))
+          DEB
           ls -l *.deb
       - uses: actions/upload-artifact@v4
         with:
